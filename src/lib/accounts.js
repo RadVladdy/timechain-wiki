@@ -19,7 +19,7 @@ export async function nlib() { if (!nostrMod) nostrMod = await import("./nostr.j
 export async function plib() { if (!pubkyMod) pubkyMod = await import("./pubky.js"); return pubkyMod; }
 
 // { nostr: {pubkey, npub, method, name?, avatar?} | null,
-//   pubky: {pubky, label, export, name?, avatar?} | null }
+//   pubky: {pubky, label, storeId? | export?, name?, avatar?} | null }
 const acct = { nostr: null, pubky: null };
 
 export const nostr = () => acct.nostr;
@@ -134,11 +134,14 @@ export async function loadProfile(rail) {
     const prof = rail === "pubky"
       ? await (await plib()).getProfile()
       : await (await nlib()).fetchProfile(u.pubkey);
-    if (!prof) return null;
-    if (prof.name) u.name = prof.name;
+    // "Looked, found nothing" must be recorded as null, not left undefined:
+    // the account dialog re-asks while a name is undefined and re-renders when
+    // the answer lands, so an identity with no profile looped without pause.
+    if (!prof) { if (u.name === undefined) u.name = null; return null; }
+    u.name = prof.name || null;
     if (prof.image) u.avatar = prof.image;
     return prof;
-  } catch { return null; }
+  } catch { if (u.name === undefined) u.name = null; return null; }
 }
 
 export async function loadProfiles() {
@@ -191,7 +194,7 @@ export async function privateHighlight(hl, path) {
         if (!p.canPrivate()) {
           throw new Error(p.privUnsupported()
             ? "your homeserver doesn't offer private storage yet"
-            : "this Pubky session predates private storage — sign in again to enable it");
+            : "this Pubky sign-in doesn't include private storage — sign in again to enable it");
         }
         await p.publish(hl, p.pageKey(path), null, true);
         rails.push("pubky");
@@ -219,7 +222,7 @@ export async function canStorePrivate() {
 }
 
 // Is at least one target rail actually able to write right now? (A restored
-// session can be stale — the cookie or the signer may be gone.)
+// session can be stale — the grant, an old cookie or the signer may be gone.)
 export async function ready() {
   for (const rail of targets()) {
     try {

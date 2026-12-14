@@ -1011,7 +1011,7 @@ async function doLogin(method) {
       // may fire here (desktop / tab stays alive) OR from the resume paths in
       // init()/visibilitychange when the tab was backgrounded during the app switch.
       const p = await plib();
-      const { url, qrSvg, approved } = p.startLogin();
+      const { url, qrSvg, approved } = await p.startLogin();
       showPubkyDialog(url, qrSvg);
       approved.then(onSignedIn).catch(() => {});
       return;

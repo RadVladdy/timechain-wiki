@@ -3,7 +3,7 @@
 // at /pub/timechain.wiki/highlights/<pathKey>/<id>.json, so they follow the
 // reader across devices. Lazy-loaded by the annotation controller: the SDK is a
 // ~1.7 MB WASM bundle, kept off the page for anyone who isn't using Pubky.
-import { Pubky, AuthFlowKind } from "@synonymdev/pubky";
+import { Pubky, AuthFlowKind, GrantAuthFlow } from "@synonymdev/pubky";
 import qrcode from "qrcode-generator";
 
 const APP = "timechain.wiki";
@@ -57,51 +57,103 @@ export function canPrivate() {
 }
 
 // Keyed off the stored identity, not the live session — the "your homeserver
-// doesn't do this" fact stays true across a lapsed cookie, and the panel must
+// doesn't do this" fact stays true across a lapsed session, and the panel must
 // not fall back to blaming the sign-in when the session merely needs restoring.
 const privId = () => userId() || String((storedUser() || {}).pubky || "").replace(/^pubky:?/, "");
 export function privUnsupported() {
   try { const id = privId(); return !!id && localStorage.getItem("tw:pkpriv-unsup:" + id) === "1"; } catch { return false; }
 }
 function markPrivUnsupported() { try { const id = privId(); if (id) localStorage.setItem("tw:pkpriv-unsup:" + id, "1"); } catch {} }
+// 0.20 errors carry the HTTP status as data; older ones only in the message.
+const isMissing = (e) => e?.data?.statusCode === 404 || /\b404\b/.test(String(e?.message || e));
 const isPrivRefusal = (e) => /other than '\/pub\/'/i.test(String(e?.message || e));
 
-// The in-flight flow's authorization URL is stashed here so a sign-in that
+// ── sign-in (SDK 0.20: grant sessions) ────────────────────────────────────
+// Until 2026-12 this was the cookie flow: Pubky Ring approved, the homeserver
+// set an HTTP-only cookie, and the reader signed in again whenever it lapsed.
+// SDK 0.20 removed that flow. A sign-in is now a GRANT: Ring signs a scoped,
+// revocable permission, and the session mints its own short-lived bearer tokens
+// from it for as long as the grant lives — no lapse, no re-scan.
+//
+// Two ways to hold the grant's proof key, best first:
+//   • delegated — the SDK creates a NON-EXTRACTABLE WebCrypto key in IndexedDB,
+//     so no script (ours included) can read the secret, only use it. Needs
+//     Ed25519 in WebCrypto, which older browsers lack;
+//   • local — the SDK holds the key in memory and the saved session carries it.
+// Either way the finished session is saved in the SDK's own browser store
+// (IndexedDB, shared across tabs) and `tw:pubky` keeps only who the reader is
+// plus the store's id for that session — no secret in localStorage. If the
+// store is unavailable (no IndexedDB / Web Locks), a local session's secret is
+// exported into `tw:pubky` instead, which is what the cookie flow always did.
+//
+// The state of an in-flight flow is stashed in sessionStorage so a sign-in that
 // completes after an app-switch to Pubky Ring (which backgrounds or reloads this
-// tab) can be RESUMED on return — the relay message lives ~5 min. sessionStorage,
-// per the SDK's own guidance, and it holds a short-lived secret.
+// tab) can be RESUMED on return — the relay message lives ~5 min. It holds a
+// short-lived secret, so it is cleared the moment the flow ends either way.
 const PENDING_KEY = "tw:pubky-pending";
 export function hasPending() { try { return !!sessionStorage.getItem(PENDING_KEY); } catch { return false; } }
-function savePending(url) { try { sessionStorage.setItem(PENDING_KEY, url); } catch {} }
+function savePending(mode, state) { try { sessionStorage.setItem(PENDING_KEY, JSON.stringify({ v: 2, mode, state })); } catch {} }
+// A value left by the 0.10 build is a bare URL, not JSON: unreadable here by
+// design — that flow no longer exists, so it is dropped rather than resumed.
+function readPending() {
+  try {
+    const p = JSON.parse(sessionStorage.getItem(PENDING_KEY) || "null");
+    return p && p.v === 2 && p.state ? p : null;
+  } catch { return null; }
+}
 export function cancelPending() { try { sessionStorage.removeItem(PENDING_KEY); } catch {} }
 
+// One approval wait per page. The dialog's own wait and the return-from-Ring
+// resume would otherwise both poll the relay and both try to redeem the same
+// approval; the second caller is handed the first one's promise instead.
+let inflight = null;
+function track(p) {
+  const mine = p.finally(() => { if (inflight === mine) inflight = null; });
+  inflight = mine;
+  return mine;
+}
+
 async function sessionToUser(s) {
+  const old = session;
+  const prev = storedUser();
   session = s;
-  let exported = "";
-  try { exported = s.export(); } catch {}
   const pk = s.info.publicKey.toString();
-  const u = { method: "pubky", pubky: pk, label: shortId(pk), export: exported };
+  const u = { method: "pubky", pubky: pk, label: shortId(pk) };
+  const bs = client().browserSessionStore;
+  try {
+    if (await bs.isAvailable()) u.storeId = (await bs.save(s)).id;
+  } catch {}
+  if (!u.storeId) { try { u.export = await s.exportLocalSecret(); } catch {} }
   store(u);
   cancelPending();
+  // A fresh approval replaces the previous sign-in (the "sign in again to
+  // enable private storage" path). Revoke the one it replaces so stale grants
+  // don't pile up on the reader's homeserver; never fatal.
+  if (old && old !== s) { try { await old.signout(); } catch {} }
+  if (prev && prev.storeId && prev.storeId !== u.storeId) { try { await bs.remove(prev.storeId); } catch {} }
   return u;
 }
 
-// Begin a sign-in flow. Returns the pubkyauth:// URL (deep link) + a QR SVG to
-// show, and a promise that resolves to the user once approved in Pubky Ring
+// Begin a sign-in flow. Resolves to the pubkyauth:// URL (deep link) + a QR SVG
+// to show, and a promise that resolves to the user once approved in Pubky Ring
 // (this resolves in-page — desktop QR scan, or mobile if the tab stays alive).
-export function startLogin() {
-  // SDK 0.10 renamed startAuthFlow → startCookieAuthFlow. (There is also a newer
-  // grant-backed flow with self-refreshing sessions, which would remove the
-  // "sign in again when the cookie lapses" friction — a deliberate follow-up, not
-  // folded into this upgrade.)
-  const flow = client().startCookieAuthFlow(CAPS, AuthFlowKind.signin());
+// Async since 0.20: creating the delegated key is.
+export async function startLogin() {
+  const opts = { clientId: APP };
+  let flow = null, mode = "local";
+  if (GrantAuthFlow.isDelegationAvailable) {
+    // isDelegationAvailable is a coarse check; a browser can expose WebCrypto
+    // without Ed25519, in which case this rejects and the local flow takes over.
+    try { flow = await GrantAuthFlow.startDelegated(CAPS, AuthFlowKind.signin(), opts); mode = "delegated"; } catch { flow = null; }
+  }
+  if (!flow) flow = await client().startGrantAuthFlow(CAPS, AuthFlowKind.signin(), opts);
   const url = flow.authorizationUrl;
-  savePending(url);
+  savePending(mode, mode === "delegated" ? flow.saveDelegated() : flow.saveLocal());
   const qr = qrcode(0, "M");
   qr.addData(url);
   qr.make();
   const qrSvg = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
-  const approved = flow.awaitApproval().then(sessionToUser);
+  const approved = track(flow.awaitApproval().then(sessionToUser));
   return { url, qrSvg, approved };
 }
 
@@ -109,32 +161,48 @@ export function startLogin() {
 // the hand-off to Pubky Ring. Returns the user, or null if nothing's pending / it
 // expired. Clears the pending marker on a terminal failure so it won't retry.
 export async function resume() {
-  let url;
-  try { url = sessionStorage.getItem(PENDING_KEY); } catch {}
-  if (!url) return null;
+  if (inflight) return inflight.catch(() => null);
+  const p = readPending();
+  if (!p) { cancelPending(); return null; }
   try {
-    const flow = client().resumeCookieAuthFlow(url);
-    return await flow.awaitApproval().then(sessionToUser);
+    const flow = p.mode === "delegated"
+      ? await client().resumeDelegatedGrantAuthFlow(p.state)
+      : client().resumeGrantAuthFlow(p.state);
+    if (inflight) return inflight.catch(() => null);   // a second caller got here first
+    return await track(flow.awaitApproval().then(sessionToUser));
   } catch { cancelPending(); return null; }
 }
 
-// Re-establish a saved session (needs the homeserver cookie still present). Keeps
-// the user shown as signed-in even if the session can't be restored — a write
-// will surface the need to re-approve.
+// Re-establish a saved session. Three shapes of saved user, newest first:
+//   • storeId — a grant session in the SDK's browser store (0.20 sign-ins);
+//   • export from a 0.20 local grant session — a secret token, self-refreshing;
+//   • export from a 0.10 COOKIE session — a metadata snapshot; restoring needs
+//     the homeserver cookie to still be alive in this browser. Readers who
+//     signed in before the upgrade keep working this way until it lapses, and
+//     their next sign-in is a grant.
+// `restoreSession` takes both export shapes. Keeps the user shown as signed-in
+// even if the session can't be restored — a write will surface the need to
+// re-approve.
 export async function restore() {
   const u = storedUser();
   if (!u) return null;
-  if (u.export) {
-    // 0.10 moved restore onto the facade (was the static `Session.restore`).
+  if (u.storeId) {
+    try { session = await client().browserSessionStore.restore(u.storeId); } catch {}
+  } else if (u.export) {
     try { session = await client().restoreSession(u.export); } catch {}
   }
   return u;
 }
 
+// Signing out revokes the grant on the homeserver (every tab using it), then
+// forgets the saved session and its key locally.
 export async function logout() {
+  const u = storedUser();
   try { if (session) await session.signout(); } catch {}
   session = null;
+  try { if (u && u.storeId) await client().browserSessionStore.remove(u.storeId); } catch {}
   try { localStorage.removeItem(AUTH_KEY); } catch {}
+  cancelPending();
 }
 
 // `link` optionally carries the reader's Nostr key (see accounts.js § cross-rail
@@ -150,7 +218,7 @@ export async function publish(hl, key, link, priv) {
   if (priv && !canPrivate()) {
     throw new Error(privUnsupported()
       ? "your homeserver doesn't offer private storage yet"
-      : "this Pubky session predates private storage — sign in again to enable it");
+      : "this Pubky sign-in doesn't include private storage — sign in again to enable it");
   }
   const rec = {
     id: hl.id,
@@ -204,7 +272,7 @@ const SHARE_FILE = `/pub/${APP}/share.json`;
 export async function getShared() {
   if (!session) return null; // unknown
   try { const m = await session.storage.getJson(SHARE_FILE); return !!(m && m.share); }
-  catch (e) { return /404/.test(String(e?.message || e)) ? false : null; }
+  catch (e) { return isMissing(e) ? false : null; }
 }
 
 export async function setShared(on) {
