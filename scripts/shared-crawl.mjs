@@ -361,10 +361,16 @@ async function pubkyProfiles(keys) {
     const c = state.profiles.pubky[z];
     if (c && Date.now() - c.fetchedAt < PROFILE_TTL) continue;
     let name = null;
-    try {
-      const prof = await withTimeout(anon.publicStorage.getJson(`pubky://${z}/pub/pubky.app/profile.json`), 15000, "pk profile");
-      if (prof && typeof prof.name === "string") name = prof.name.slice(0, 60);
-    } catch {}
+    // pubky.app moved every account to the Social v1 layout on 2026-12-01 and
+    // only writes there now, so the v1 profile is the current one. The 0.x
+    // record is the fallback for an identity that has not been migrated — on a
+    // migrated account it still exists but is a frozen copy.
+    for (const path of ["/pub/social/v1/profile.json", "/pub/pubky.app/profile.json"]) {
+      try {
+        const prof = await withTimeout(anon.publicStorage.getJson(`pubky://${z}${path}`), 15000, "pk profile");
+        if (prof && typeof prof.name === "string") { name = prof.name.slice(0, 60); break; }
+      } catch {}
+    }
     state.profiles.pubky[z] = { name, fetchedAt: Date.now() };
   }
 }

@@ -252,9 +252,13 @@ export async function publishSuggestion({ exact, text, path }) {
 
 const toPath = (u) => (u.startsWith("pubky://") ? u.replace(/^pubky:\/\/[^/]+/, "") : (u.startsWith("/pub/") ? u : null));
 
-// Resolve a pubky.app profile `image` value to a displayable URL. In pubky.app an
-// avatar is a two-step chain: profile.image → a /files/<id> record (JSON) whose
-// `src` points at the actual /blobs/<id> bytes, tagged with a content_type.
+// Resolve a pubky.app profile `image` value to a displayable URL. Two shapes:
+//   • Social v1 (pubky.app since 2026-12-01): the image IS the file —
+//     /pub/social/v1/files/<hash>.<ext>, content-addressed, its type in the
+//     extension. One read.
+//   • 0.x: a two-step chain — profile.image → a /files/<id> record (JSON) whose
+//     `src` points at the actual /blobs/<id> bytes, tagged with a content_type.
+const EXT_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", avif: "image/avif" };
 async function resolveImage(img) {
   if (!img || typeof img !== "string") return null;
   if (/^(https?:|data:)/.test(img)) return img;
@@ -262,7 +266,9 @@ async function resolveImage(img) {
   if (!path) return null;
   let contentType = "";
   try {
-    if (/\/files\//.test(path)) {
+    const v1 = path.match(/^\/pub\/social\/v1\/files\/[^/]+\.([a-z0-9]+)$/i);
+    if (v1) contentType = EXT_TYPES[v1[1].toLowerCase()] || "";
+    else if (/\/files\//.test(path)) {
       const rec = await session.storage.getJson(path);            // file record → blob
       if (rec && rec.src) { contentType = rec.content_type || ""; path = toPath(rec.src) || path; }
     }
@@ -272,14 +278,19 @@ async function resolveImage(img) {
 }
 
 // The reader's pubky.app profile (name + avatar), if they have one. Best-effort:
-// many Pubky Ring users have no pubky.app profile, so null is normal.
+// many Pubky Ring users have no pubky.app profile, so null is normal. Social v1
+// first — it is the only layout pubky.app still writes — then the 0.x record,
+// which on a migrated account is a frozen copy and on an unmigrated one is all
+// there is.
 export async function getProfile() {
   if (!session) return null;
-  try {
-    const prof = await session.storage.getJson("/pub/pubky.app/profile.json");
-    if (!prof) return null;
-    return { name: prof.name || null, image: await resolveImage(prof.image) };
-  } catch { return null; }
+  for (const path of ["/pub/social/v1/profile.json", "/pub/pubky.app/profile.json"]) {
+    try {
+      const prof = await session.storage.getJson(path);
+      if (prof && (prof.name || prof.image)) return { name: prof.name || null, image: await resolveImage(prof.image) };
+    } catch {}
+  }
+  return null;
 }
 
 // list() gives `pubky://<user>/pub/…` URLs; storage calls want the bare path.
