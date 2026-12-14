@@ -38,16 +38,21 @@ const file = (k, id, priv) => dir(k, priv) + id + ".json";
 
 export function hasSession() { return !!session; }
 
-// Whether THIS session may use the private namespace. Two independent gates,
-// both learned the hard way:
-//   • the SESSION — sign-ins from before private storage existed hold `/pub/`
-//     only, and the reader re-approves in Pubky Ring to upgrade;
+// Whether THIS session may use the private namespace. Two independent gates:
+//   • the SESSION — a sign-in approved without the `/priv/` scope (an old one,
+//     or one where the reader declined it in Pubky Ring) holds `/pub/` only,
+//     and the reader approves again to add it;
 //   • the HOMESERVER — Pubky Ring can grant `/priv/` while the reader's
-//     homeserver still refuses it (Synonym's production homeserver 403s with
-//     "Writing to directories other than '/pub/' is forbidden" — the feature is
-//     ALPHA and they sensibly keep it off in production; verified on a real
-//     RadVladdy sign-in 2026-08-10). That refusal is remembered per identity so
-//     the UI stops promising a Private that can never succeed.
+//     homeserver still refuses the write. Synonym's production homeserver did
+//     exactly that in 2026-08 (403, "Writing to directories other than '/pub/'
+//     is forbidden") and ACCEPTS it since its upgrade — verified on a real
+//     RadVladdy sign-in 2026-12-14. Other homeservers can still refuse: an old
+//     build, or an operator limiting a user's write paths.
+// A refusal is remembered per identity so the UI stops promising a Private
+// that cannot succeed — but only for a while. Homeservers get upgraded, so the
+// memory EXPIRES and the next private write simply tries again. A flag written
+// by the earlier build (a bare "1", no date) is treated as already expired:
+// every one of those was recorded against software that has since changed.
 export function canPrivate() {
   if (!session) return false;
   if (privUnsupported()) return false;
@@ -59,14 +64,27 @@ export function canPrivate() {
 // Keyed off the stored identity, not the live session — the "your homeserver
 // doesn't do this" fact stays true across a lapsed session, and the panel must
 // not fall back to blaming the sign-in when the session merely needs restoring.
+const PRIV_UNSUP_TTL = 7 * 24 * 60 * 60 * 1000;
 const privId = () => userId() || String((storedUser() || {}).pubky || "").replace(/^pubky:?/, "");
 export function privUnsupported() {
-  try { const id = privId(); return !!id && localStorage.getItem("tw:pkpriv-unsup:" + id) === "1"; } catch { return false; }
+  try {
+    const id = privId();
+    if (!id) return false;
+    const K = "tw:pkpriv-unsup:" + id;
+    const v = localStorage.getItem(K);
+    if (!v) return false;
+    const at = Number(v);
+    if (at > 1 && Date.now() - at < PRIV_UNSUP_TTL) return true;
+    localStorage.removeItem(K);   // expired, or the undated legacy "1"
+    return false;
+  } catch { return false; }
 }
-function markPrivUnsupported() { try { const id = privId(); if (id) localStorage.setItem("tw:pkpriv-unsup:" + id, "1"); } catch {} }
+function markPrivUnsupported() { try { const id = privId(); if (id) localStorage.setItem("tw:pkpriv-unsup:" + id, String(Date.now())); } catch {} }
 // 0.20 errors carry the HTTP status as data; older ones only in the message.
 const isMissing = (e) => e?.data?.statusCode === 404 || /\b404\b/.test(String(e?.message || e));
-const isPrivRefusal = (e) => /other than '\/pub\/'/i.test(String(e?.message || e));
+// canPrivate() has already confirmed the session holds the scope, so a 403 on a
+// private write is the homeserver's own policy, whatever its wording.
+const isPrivRefusal = (e) => e?.data?.statusCode === 403 || /other than '\/pub\/'/i.test(String(e?.message || e));
 
 // ── sign-in (SDK 0.20: grant sessions) ────────────────────────────────────
 // Until 2026-12 this was the cookie flow: Pubky Ring approved, the homeserver
@@ -371,7 +389,7 @@ const toStoragePath = (u) => u.replace(/^pubky:\/\/[^/]+/, "");
 // from an empty array. The caller prunes local copies of records the server no
 // longer returns, so "the request failed" must never be mistaken for "you have
 // none": that would delete the reader's own highlights off their device. This
-// matters most for /priv/, which upstream ships as ALPHA and warns may "change
+// matters most for /priv/, which upstream first shipped as ALPHA, warning it may "change
 // or disappear" — the exact scenario where list() starts failing.
 async function readDir(path, priv, withUrl) {
   let urls = [];
