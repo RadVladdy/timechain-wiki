@@ -5,6 +5,7 @@
 // ~1.7 MB WASM bundle, kept off the page for anyone who isn't using Pubky.
 import { Pubky, AuthFlowKind, GrantAuthFlow } from "@synonymdev/pubky";
 import qrcode from "qrcode-generator";
+import { isMissing, toStoragePath, listPageDir } from "./pubky-listing.js";
 
 const APP = "timechain.wiki";
 // Two namespaces, both requested at sign-in: `/pub/` is world-readable (the
@@ -33,7 +34,8 @@ export function shortId(pk) {
 export function pageKey(path) {
   return path.replace(/^\/|\/$/g, "").replace(/[^a-z0-9]+/gi, "-").toLowerCase() || "home";
 }
-const dir = (k, priv) => `${priv ? "/priv" : "/pub"}/${APP}/highlights/${k}/`;
+const tree = (priv) => `${priv ? "/priv" : "/pub"}/${APP}/highlights/`;
+const dir = (k, priv) => tree(priv) + k + "/";
 const file = (k, id, priv) => dir(k, priv) + id + ".json";
 
 export function hasSession() { return !!session; }
@@ -80,8 +82,6 @@ export function privUnsupported() {
   } catch { return false; }
 }
 function markPrivUnsupported() { try { const id = privId(); if (id) localStorage.setItem("tw:pkpriv-unsup:" + id, String(Date.now())); } catch {} }
-// 0.20 errors carry the HTTP status as data; older ones only in the message.
-const isMissing = (e) => e?.data?.statusCode === 404 || /\b404\b/.test(String(e?.message || e));
 // canPrivate() has already confirmed the session holds the scope, so a 403 on a
 // private write is the homeserver's own policy, whatever its wording.
 const isPrivRefusal = (e) => e?.data?.statusCode === 403 || /other than '\/pub\/'/i.test(String(e?.message || e));
@@ -379,9 +379,6 @@ export async function getProfile() {
   return null;
 }
 
-// list() gives `pubky://<user>/pub/…` URLs; storage calls want the bare path.
-const toStoragePath = (u) => u.replace(/^pubky:\/\/[^/]+/, "");
-
 // Read every .json record under a directory, tagged with the namespace it came
 // from. `pubky` = public on the homeserver, `pubkyp` = owner-only — mirroring
 // the nostr/nostrp pair so the rest of the app treats them uniformly.
@@ -391,9 +388,17 @@ const toStoragePath = (u) => u.replace(/^pubky:\/\/[^/]+/, "");
 // none": that would delete the reader's own highlights off their device. This
 // matters most for /priv/, which upstream first shipped as ALPHA, warning it may "change
 // or disappear" — the exact scenario where list() starts failing.
-async function readDir(path, priv, withUrl) {
+// `tree`, when given, is the highlights root this page folder sits in: a 404 on
+// the folder then counts as empty if (and only if) that same tree still lists
+// another highlight — see pubky-listing.js for the rule and its reason.
+async function readDir(path, priv, withUrl, tree) {
   let urls = [];
-  try { urls = await session.storage.list(path); } catch { return null; }
+  if (tree) {
+    urls = await listPageDir(session.storage, path, tree);
+    if (urls === null) return null;
+  } else {
+    try { urls = await session.storage.list(path); } catch { return null; }
+  }
   const files = [];
   for (const u of urls) {
     const p = toStoragePath(u);
@@ -435,8 +440,8 @@ export async function fetchAll() {
 // used to prune local copies (see readDir).
 export async function fetch(key) {
   if (!session) return { items: [], answered: {} };
-  const pub = await readDir(dir(key, false), false, false);
-  const priv = canPrivate() ? await readDir(dir(key, true), true, false) : null;
+  const pub = await readDir(dir(key, false), false, false, tree(false));
+  const priv = canPrivate() ? await readDir(dir(key, true), true, false, tree(true)) : null;
   return {
     items: [...(pub || []), ...(priv || [])],
     answered: { pubky: pub !== null, pubkyp: priv !== null },
