@@ -1152,7 +1152,9 @@ async function syncRemote() {
     // returns was deleted elsewhere. Only for rails that actually ANSWERED —
     // accounts.js omits a rail that failed, so a flaky connection never deletes.
     for (const p of prune) {
-      for (const h of store.all().filter((x) => x.source === p.source && !p.ids.has(x.id))) store.remove(h.id);
+      // `keepBefore` (Pubky only): a copy made before the reader's homeserver
+      // changed is not a ghost — the new homeserver may simply never have had it.
+      for (const h of store.all().filter((x) => x.source === p.source && !p.ids.has(x.id) && !(p.keepBefore && (x.createdAt || 0) < p.keepBefore))) store.remove(h.id);
     }
     list = store.all();
     if (incoming.length) list = store.merge(incoming);

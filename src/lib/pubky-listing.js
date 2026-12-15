@@ -41,6 +41,35 @@ async function provesOtherHighlight(storage, tree, pageDir) {
   return false;
 }
 
+// THE HOMESERVER-CHANGE GUARD. The key moves with the reader; the files do not.
+// A reader who points their key at a new homeserver WITHOUT copying their data
+// across has highlights that now exist only on their devices. The new
+// homeserver answers truthfully that it does not hold them, and as soon as the
+// reader makes one new highlight there it also "lists another highlight", so
+// every pruning rule above would start deleting the only copies left.
+//
+// So each device remembers, per identity, which homeserver it last saw and when
+// that changed. Returns the time before which local copies must never be
+// pruned: 0 when the homeserver has not changed on this device, the moment the
+// change was first seen when it has, and Infinity (prune nothing this pass)
+// when the homeserver cannot be told. A highlight created before the change
+// was written to the old homeserver, so its absence on the new one proves
+// nothing. A reader who did copy their data loses only this: a highlight from
+// before the move that they later delete elsewhere lingers on this device.
+// `ls` is localStorage, or anything with getItem/setItem.
+export function pruneFloor(ls, id, hs, now = Date.now()) {
+  if (!id || !hs) return Infinity;
+  const K = "tw:pkhs:" + id;
+  let rec = null;
+  try { rec = JSON.parse(ls.getItem(K) || "null"); } catch {}
+  if (rec && rec.hs === hs) return Number(rec.since) || 0;
+  // First sight on this device (nothing to compare with, so no change is
+  // assumed), or a different homeserver than last time.
+  rec = { hs, since: rec && rec.hs ? now : 0 };
+  try { ls.setItem(K, JSON.stringify(rec)); } catch {}
+  return rec.since;
+}
+
 // The entries under `pageDir`, or [] when it is PROVEN empty, or null when
 // there is no usable answer (request failed, or a 404 without proof).
 export async function listPageDir(storage, pageDir, tree) {

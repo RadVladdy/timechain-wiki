@@ -5,7 +5,7 @@
 // ~1.7 MB WASM bundle, kept off the page for anyone who isn't using Pubky.
 import { Pubky, AuthFlowKind, GrantAuthFlow } from "@synonymdev/pubky";
 import qrcode from "qrcode-generator";
-import { isMissing, toStoragePath, listPageDir } from "./pubky-listing.js";
+import { isMissing, toStoragePath, listPageDir, pruneFloor } from "./pubky-listing.js";
 
 const APP = "timechain.wiki";
 // Two namespaces, both requested at sign-in: `/pub/` is world-readable (the
@@ -435,15 +435,34 @@ export async function fetchAll() {
   return [...(pub || []), ...(priv || [])];
 }
 
+// Which homeserver this identity's key points at right now — where every
+// request of this session goes.
+// Looked up once per page load and identity.
+let hsNow = null;
+async function currentHomeserver() {
+  const id = userId();
+  if (hsNow && hsNow.id === id) return hsNow.hs;
+  try {
+    const hs = await client().getHomeserverOf(session.info.publicKey);
+    if (hs) { hsNow = { id, hs: hs.toString().replace(/^pubky:?/, "") }; return hsNow.hs; }
+  } catch {}
+  return null;
+}
+
 // Fetch this page's highlights from the homeserver — public and private.
 // `answered` reports which namespaces actually responded; only those may be
-// used to prune local copies (see readDir).
+// used to prune local copies (see readDir). `keepBefore` is the homeserver-
+// change guard: local copies created before it are never pruned (see
+// pruneFloor in pubky-listing.js).
 export async function fetch(key) {
   if (!session) return { items: [], answered: {} };
+  let keepBefore = Infinity;
+  try { keepBefore = pruneFloor(localStorage, userId(), await currentHomeserver()); } catch {}
   const pub = await readDir(dir(key, false), false, false, tree(false));
   const priv = canPrivate() ? await readDir(dir(key, true), true, false, tree(true)) : null;
   return {
     items: [...(pub || []), ...(priv || [])],
     answered: { pubky: pub !== null, pubkyp: priv !== null },
+    keepBefore,
   };
 }
